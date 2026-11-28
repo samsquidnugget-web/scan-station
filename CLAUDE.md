@@ -81,7 +81,7 @@ and export. Processing times and measured-vs-caliper errors are recorded.
 |---|---|---|---|
 | 7-Zip | 26.06 | `C:\Program Files\7-Zip\7z.exe` | runs (27 Nov 2026) |
 | COLMAP | 4.2.1, CUDA build (`colmap-x64-windows-cuda.zip`, SHA-256 matched GitHub) | `C:\Tools\COLMAP\bin\colmap.exe` | 27 Nov 2026: GPU SIFT extraction + GPU matching ran on two synthetic images (~3,060 features each, 2,819 verified matches). Not yet run on real photos. |
-| OpenMVS | v2.4.0, CUDA build (`OpenMVS_Windows_x64_CUDA.7z`, SHA-256 matched GitHub) | `C:\Tools\OpenMVS\*.exe` | 27 Nov 2026: InterfaceCOLMAP, DensifyPointCloud, ReconstructMesh, RefineMesh, TextureMesh all start; all needed DLLs present; log shows "CUDA device 0 initialized: NVIDIA GeForce GTX 1650". Not yet run on a real scene. |
+| OpenMVS | v2.4.0, CUDA build (`OpenMVS_Windows_x64_CUDA.7z`, SHA-256 matched GitHub) | `C:\Tools\OpenMVS\*.exe` | 27 Nov 2026: InterfaceCOLMAP, DensifyPointCloud, ReconstructMesh, RefineMesh, TextureMesh all start; all needed DLLs present; log shows "CUDA device 0 initialized: NVIDIA GeForce GTX 1650". 29 Nov 2026: on a real scene, InterfaceCOLMAP works, but **DensifyPointCloud on the GPU fails with CUDA error 500**, so it runs on the CPU instead (see Phase 2 status). |
 | NVIDIA CUDA Toolkit | 13.0 | `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0` | Was already installed; neither COLMAP nor OpenMVS depends on it. |
 | Python packages | see `backend/requirements.txt` | `.venv\` (Python 3.12.3) | 27 Nov 2026: HEIC write+read, OpenCV blur score, trimesh OBJ/PLY/GLB export+reload all ran. |
 | Viewer packages | three 0.187.0, vite 8.4.0, typescript 7.0.2 | `viewer\node_modules\` | 27 Nov 2026: vite and tsc run; three loads in Node and builds geometry. 0 npm vulnerabilities. |
@@ -117,12 +117,93 @@ Downloaded archives are kept in `C:\Tools\_downloads\` (outside the repo).
   ReconstructMesh / RefineMesh / TextureMesh (OBJ) → trimesh writes GLB and
   vertex-coloured PLY. Presets `draft` and `quality` are in `pipeline.py`.
 
-### Verified so far (27 Nov 2026)
-- Import + photo check + thumbnails work in the browser (3-photo test).
-- COLMAP reads the focal length from the converted JPEG's EXIF ("Prior").
-- A run that can't be solved stops at "Solve cameras" with a plain message.
-- **Not yet verified:** a full run on a real object (densify → texture →
-  export), the 3D view and the downloads.
+- A failed or stopped run can **resume from a later step** (undistort onwards)
+  from the page or `POST /api/projects/{id}/run` with `resume_from`.
+  Earlier steps are reused, not redone.
+- OpenMVS GPU steps automatically **re-run on the CPU** if the GPU run fails
+  with a CUDA error. The step's detail and log say so.
+
+## Phase 2 status (updated 29 Nov 2026, 10:27)
+
+**Where we are:** step 9 of the setup plan (build and test v0). The first
+real scan (a UHF radio) is part-way through. **v0 is not yet proven end to
+end.** No model has been produced, viewed or exported yet.
+
+Setup plan: 1 GitHub ✔ · 2 repo + CLAUDE.md ✔ · 3 7-Zip ✔ · 4 COLMAP ✔ ·
+5 OpenMVS ✔ (GPU dense doesn't work, see below) · 6 LocalSend ✔ ·
+7 Python packages ✔ · 8 viewer packages ✔ · **9 build + test v0: in
+progress** · 10 RealityScan: not started (needs the owner's Epic account).
+
+### First scan: UHF radio (project `Scans/2026-11-29_radio`)
+- Object: black plastic, thin aerial, glossy screen, on a patterned carpet.
+  **Not one of the three agreed test objects.** It is a stress case (dark,
+  thin, glossy). The planned easy object (mug or shoe) hasn't been scanned
+  yet.
+- Photos: the owner put 88 files in `Scans/radio/photos` (git-ignored):
+  87 HEIC + 1 MOV. The MOV is skipped automatically. Two photo sizes at the
+  same 28 mm-equivalent framing: 44 at 5712x4284 (24 MP), 43 at 4032x3024
+  (12 MP). The camera's resolution setting probably changed mid-shoot. Next
+  time keep one setting for the whole set.
+- Photo check: 87 converted, all well exposed (brightness 134-158). 3 flagged
+  blurry and left out (IMG_1538, 1542, 1543; sharpness ~230 vs set median
+  667). Visual check agrees they're softer.
+- Run settings: Draft preset, flagged photos left out, so 84 photos.
+
+| Step | Time (Draft, 84 photos) | Result |
+|---|---|---|
+| Photo check (87 photos) | 1 min 19 s | ✔ 3 flagged blurry |
+| Find features (COLMAP, GPU) | 26 s | ✔ 2 camera calibrations (one per photo size) |
+| Match photos (COLMAP, GPU, exhaustive) | 1 min 58 s | ✔ |
+| Solve cameras (COLMAP mapper) | 15 min 29 s | ✔ **84 of 84 photos placed**, one model |
+| Undistort images | 8 s | ✔ |
+| Convert to OpenMVS | 1 s | ✔ 84 images, 34,307 sparse points |
+| Dense point cloud (OpenMVS, GPU) | fails at once | ✖ `CUDA error ... named symbol not found (code 500)` |
+| Dense point cloud (OpenMVS, CPU fallback) | running since 10:25 | ⏳ about 40-45 s per depth map so far (2 of 84 written at 10:26) |
+| Mesh, refine, texture, export | not reached | - |
+
+### What worked
+- LocalSend Media transfer (original HEIC + EXIF), import, HEIC conversion,
+  blur/exposure flags, thumbnails.
+- COLMAP on the GPU (features + matching) and the camera solve: all 84 photos
+  placed, on the first try.
+- One shared calibration per photo size (`single_camera_per_folder`, with
+  images hard-linked into `work/colmap/images/camN_WxH/`).
+- Resume from a step (used here to restart at the dense step without
+  redoing the 15-minute camera solve). The CPU fallback triggered correctly.
+
+### What didn't work / problems found
+- **OpenMVS v2.4.0 CUDA build: GPU dense matching fails on the GTX 1650**
+  (compute 7.5) with CUDA error 500, "named symbol not found". The GPU starts,
+  but the patch-match code isn't found for this card. Most likely the
+  download wasn't built with code for this GPU generation (not yet
+  confirmed). Dense now runs on the CPU, which is much slower.
+- Camera solve is slow (15.5 min for 84 photos, CPU-bound incremental
+  mapper).
+- After an update the browser kept showing the old page (cached
+  `index.html`). Fixed in code with a `no-cache` header on the page and API.
+  **The fix isn't active or tested yet:** it needs a server restart after
+  the current run.
+- Owner's message gave the photo folder as `C:\ScanStation\scans\radio\photos`.
+  It's actually `C:\Claude Code Stuff\ScanStation\Scans\radio\photos`.
+
+### Next steps
+1. Let the CPU dense step finish. Then mesh, refine (CPU), texture and export.
+   Record their times here.
+2. Check the result in the viewer (textured, shaded, wireframe, points) and
+   that the OBJ / PLY / GLB downloads open. Only then call v0 working.
+3. Restart the server and confirm the page no longer shows stale versions.
+4. Fix GPU dense, then measure the difference. Options, in order:
+   a) look for an OpenMVS Windows CUDA build that includes compute 7.5;
+   b) use COLMAP's own GPU dense step (`patch_match_stereo`, which runs on
+      this card) and feed its depth maps to OpenMVS;
+   c) keep CPU dense if the times are acceptable.
+5. Try COLMAP's `global_mapper` (GLOMAP) to cut the 15-minute camera solve.
+6. Scan the agreed test objects: mug or shoe (easy), then the metal bracket
+   (accuracy). The bracket needs a scale reference (ArUco scale bar or
+   two-point scale in the viewer), which isn't built yet. Then the glossy or
+   white item (stress).
+7. Install RealityScan (owner creates a free Epic account) and run the same
+   photos through it for comparison.
 
 ## Conventions
 

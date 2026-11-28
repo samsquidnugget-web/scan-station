@@ -33,6 +33,16 @@ async def lifespan(_app):
 app = FastAPI(title="Scan Station v0", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def no_cache_page(request, call_next):
+    # The page itself must always be re-checked, or the browser keeps showing an
+    # old version after an update. (Its JS/CSS files have unique names already.)
+    response = await call_next(request)
+    if request.url.path in ("/", "/index.html") or request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 def _get(pid: str) -> dict:
     if not projects.exists(pid):
         raise HTTPException(404, f"No project {pid!r}")
@@ -58,6 +68,7 @@ class NewProject(BaseModel):
 class RunRequest(BaseModel):
     preset: str = "draft"
     exclude_flagged: bool = False
+    resume_from: str | None = None
 
 
 @app.get("/api/status")
@@ -97,7 +108,7 @@ def get_project(pid: str):
 def run(pid: str, req: RunRequest):
     _get(pid)
     try:
-        runner.start_reconstruction(pid, req.preset, req.exclude_flagged)
+        runner.start_reconstruction(pid, req.preset, req.exclude_flagged, req.resume_from)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except RuntimeError as e:

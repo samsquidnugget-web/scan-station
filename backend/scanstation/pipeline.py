@@ -2,6 +2,7 @@
 
 Only one job runs at a time, because they all share the 4 GB GPU.
 """
+import os
 import shutil
 import struct
 import subprocess
@@ -55,6 +56,12 @@ RECON_STAGES = [
 ]
 
 MAX_VIEWER_POINTS = 2_000_000
+
+# Files in work/mvs each stage writes (removed when resuming from that stage).
+STAGE_OUTPUT_PREFIX = {"interface": "scene.", "densify": "scene_dense", "mesh": "scene_mesh",
+                       "refine": "scene_refine", "texture": "scene_texture"}
+# Stages a run can restart from (everything before them must already be done).
+RESUMABLE = ("undistort", "interface", "densify", "mesh", "refine", "texture", "export")
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -81,14 +88,33 @@ class JobRunner:
     def start_check(self, pid: str) -> None:
         self._start(pid, "check", self._run_check, {})
 
-    def start_reconstruction(self, pid: str, preset: str, exclude_flagged: bool) -> None:
+    def start_reconstruction(self, pid: str, preset: str, exclude_flagged: bool,
+                             resume_from: str | None = None) -> None:
         if preset not in PRESETS:
             raise ValueError(f"Unknown preset {preset!r}")
         p = projects.load(pid)
         if not all("sharpness" in ph for ph in p["photos"]):
             raise ValueError("Photo checks haven't finished for this project yet.")
+        carry = None
+        if resume_from:
+            if resume_from not in RESUMABLE:
+                raise ValueError(f"Can't resume from {resume_from!r}; choose one of {', '.join(RESUMABLE)}.")
+            job = p.get("job") or {}
+            if job.get("kind") != "reconstruct":
+                raise ValueError("No earlier reconstruction to resume.")
+            order = [k for k, _ in RECON_STAGES]
+            before = order[:order.index(resume_from)]
+            prev = {s["key"]: s for s in job["stages"]}
+            not_done = [k for k in before if prev.get(k, {}).get("status") not in ("done", "reused")]
+            if not_done:
+                raise ValueError(f"Can't resume from {resume_from!r}: earlier stage(s) "
+                                 f"{', '.join(not_done)} didn't finish.")
+            # The photo set is fixed by the camera solve, so keep that run's choice.
+            exclude_flagged = job["options"].get("exclude_flagged", exclude_flagged)
+            carry = {k: {**prev[k], "status": "reused"} for k in before}
         self._start(pid, "reconstruct", self._run_reconstruction,
-                    {"preset": preset, "exclude_flagged": exclude_flagged})
+                    {"preset": preset, "exclude_flagged": exclude_flagged, "resume_from": resume_from},
+                    carry)
 
     def cancel(self, pid: str) -> bool:
         if self.current != pid or not self.busy():
@@ -102,7 +128,7 @@ class JobRunner:
         return True
 
     # ---------- internals ----------
-    def _start(self, pid, kind, fn, opts) -> None:
+    def _start(self, pid, kind, fn, opts, carry: dict | None = None) -> None:
         with self._lock:
             if self.busy():
                 raise RuntimeError(f"Another job is running (project {self.current}). "
@@ -115,7 +141,8 @@ class JobRunner:
                 p["job"] = {
                     "kind": kind, "status": "running", "started": projects.now(),
                     "finished": None, "error": None, "options": opts,
-                    "stages": [{"key": k, "label": lbl, "status": "pending", "seconds": None,
+                    "stages": [(carry or {}).get(k) or
+                               {"key": k, "label": lbl, "status": "pending", "seconds": None,
                                 "detail": None} for k, lbl in stages],
                 }
                 p["status"] = "checking" if kind == "check" else "running"
@@ -230,47 +257,84 @@ class JobRunner:
                     f"{len(results)} photos converted, {n_flag} flagged")
 
     # ---------- job: reconstruction ----------
-    def _run_reconstruction(self, pid, preset, exclude_flagged) -> None:
+    def _run_reconstruction(self, pid, preset, exclude_flagged, resume_from=None) -> None:
         cfg = PRESETS[preset]
         d = projects.project_dir(pid)
         work = d / "work"
-        images = work / "images"
         cdir, dense, mvs = work / "colmap", work / "dense", work / "mvs"
+        order = [k for k, _ in RECON_STAGES]
+        first = order.index(resume_from) if resume_from else 0
 
-        # Fresh run: clear previous intermediates, results and logs.
-        for folder in (cdir, dense, mvs, d / "models", d / "exports"):
+        def todo(key: str) -> bool:
+            return order.index(key) >= first
+
+        if first == 0:
+            # Fresh run: clear previous intermediates, results and logs.
+            for folder in (cdir, dense, mvs):
+                shutil.rmtree(folder, ignore_errors=True)
+            for f in (d / "logs").glob("*.log"):
+                f.unlink()
+        else:
+            # Resume: keep earlier stages' outputs, remove this stage onwards.
+            for key in order[first:]:
+                (d / "logs" / f"{key}.log").unlink(missing_ok=True)
+                if key == "undistort":
+                    shutil.rmtree(dense, ignore_errors=True)
+                prefix = STAGE_OUTPUT_PREFIX.get(key)
+                if prefix and mvs.is_dir():
+                    for f in mvs.glob(prefix + "*"):
+                        f.unlink()
+        for folder in (d / "models", d / "exports"):
             shutil.rmtree(folder, ignore_errors=True)
-        for f in (d / "logs").glob("*.log"):
-            f.unlink()
-        for folder in (cdir, mvs, d / "models", d / "exports"):
             folder.mkdir(parents=True)
+        for folder in (cdir, mvs):
+            folder.mkdir(parents=True, exist_ok=True)
         projects.update(pid, lambda p: p.update(result=None))
 
-        p = projects.load(pid)
-        use = [ph for ph in p["photos"] if not (exclude_flagged and ph.get("flags"))]
-        if len(use) < 3:
-            raise StageFailed(f"Only {len(use)} photos left after excluding flagged ones.")
-        (cdir / "image_list.txt").write_text("\n".join(ph["image"] for ph in use) + "\n", "utf-8")
-        single_camera = photomod.camera_groups(use) == 1
+        images = cdir / "images"
         db = cdir / "database.db"
-
-        self._timed(pid, "features", lambda: self._exec(pid, "features", [
-            COLMAP_EXE, "feature_extractor",
-            "--database_path", db, "--image_path", images,
-            "--image_list_path", cdir / "image_list.txt",
-            "--ImageReader.camera_model", "SIMPLE_RADIAL",
-            "--ImageReader.single_camera", int(single_camera),
-            "--FeatureExtraction.use_gpu", 1,
-            "--FeatureExtraction.max_image_size", cfg["sift_max_image_size"],
-        ], cdir) or f"{len(use)} photos, {'one shared camera' if single_camera else 'several cameras'}")
-
-        self._timed(pid, "matching", lambda: self._exec(pid, "matching", [
-            COLMAP_EXE, "exhaustive_matcher", "--database_path", db,
-            "--FeatureMatching.use_gpu", 1, "--FeatureMatching.guided_matching", 1,
-        ], cdir))
-
         sparse = cdir / "sparse"
-        sparse.mkdir()
+
+        if todo("features"):
+            p = projects.load(pid)
+            use = [ph for ph in p["photos"] if not (exclude_flagged and ph.get("flags"))]
+            if len(use) < 3:
+                raise StageFailed(f"Only {len(use)} photos left after excluding flagged ones.")
+            # One sub-folder per (size, zoom) group, so COLMAP shares one camera
+            # calibration per group (single_camera_per_folder). Hard links: no copying.
+            groups: dict[tuple, str] = {}
+            names = []
+            for ph in use:
+                key = (ph["width"], ph["height"], ph["focal35"])
+                if key not in groups:
+                    groups[key] = f"cam{len(groups) + 1}_{ph['width']}x{ph['height']}"
+                sub = images / groups[key]
+                sub.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(work / "images" / ph["image"], sub / ph["image"])
+                except OSError:
+                    shutil.copy2(work / "images" / ph["image"], sub / ph["image"])
+                names.append(f"{groups[key]}/{ph['image']}")
+            (cdir / "image_list.txt").write_text("\n".join(names) + "\n", "utf-8")
+            projects.update(pid, lambda p: p.update(photos_used=len(use)))
+
+            self._timed(pid, "features", lambda: self._exec(pid, "features", [
+                COLMAP_EXE, "feature_extractor",
+                "--database_path", db, "--image_path", images,
+                "--image_list_path", cdir / "image_list.txt",
+                "--ImageReader.camera_model", "SIMPLE_RADIAL",
+                "--ImageReader.single_camera_per_folder", 1,
+                "--FeatureExtraction.use_gpu", 1,
+                "--FeatureExtraction.max_image_size", cfg["sift_max_image_size"],
+            ], cdir) or f"{len(use)} photos, {len(groups)} camera calibration(s): "
+                        + ", ".join(f"{g} ({sum(n.startswith(g + '/') for n in names)})"
+                                    for g in groups.values()))
+
+        if todo("matching"):
+            self._timed(pid, "matching", lambda: self._exec(pid, "matching", [
+                COLMAP_EXE, "exhaustive_matcher", "--database_path", db,
+                "--FeatureMatching.use_gpu", 1, "--FeatureMatching.guided_matching", 1,
+            ], cdir))
 
         def mapping():
             no_model = ("COLMAP could not work out where the photos were taken from "
@@ -292,44 +356,69 @@ class JobRunner:
             n, best = max(models)
             if n < 3:
                 raise StageFailed(f"COLMAP only placed {n} photos.")
-            projects.update(pid, lambda p: p.update(sparse_model=best.name))
-            self._registered = n
-            return (f"{n} of {len(use)} photos placed"
+            projects.update(pid, lambda p: p.update(sparse_model=best.name, registered_photos=n))
+            used = projects.load(pid).get("photos_used", "?")
+            return (f"{n} of {used} photos placed"
                     + (f" (in {len(models)} separate pieces; using the biggest)" if len(models) > 1 else ""))
-        self._timed(pid, "mapping", mapping)
+
+        if todo("mapping"):
+            shutil.rmtree(sparse, ignore_errors=True)
+            sparse.mkdir()
+            self._timed(pid, "mapping", mapping)
         best = sparse / projects.load(pid)["sparse_model"]
+        if "registered_photos" not in projects.load(pid):
+            n_reg = registered_images(best)
+            projects.update(pid, lambda p: p.update(registered_photos=n_reg))
 
-        self._timed(pid, "undistort", lambda: self._exec(pid, "undistort", [
-            COLMAP_EXE, "image_undistorter", "--image_path", images, "--input_path", best,
-            "--output_path", dense, "--output_type", "COLMAP",
-            "--max_image_size", cfg["undistort_max_image_size"],
-        ], cdir))
+        if todo("undistort"):
+            self._timed(pid, "undistort", lambda: self._exec(pid, "undistort", [
+                COLMAP_EXE, "image_undistorter", "--image_path", images, "--input_path", best,
+                "--output_path", dense, "--output_type", "COLMAP",
+                "--max_image_size", cfg["undistort_max_image_size"],
+            ], cdir))
 
-        def omvs(key, tool, *args):
-            self._exec(pid, key, [openmvs(tool), *args, "-w", mvs], mvs)
+        def omvs(key, tool, *args, gpu: bool = True):
+            """Run an OpenMVS tool. If its GPU code fails with a CUDA error, re-run on CPU."""
+            base = [openmvs(tool), *args, "-w", mvs]
+            if not gpu:
+                self._exec(pid, key, base, mvs)
+                return "CPU"
+            try:
+                self._exec(pid, key, base + ["--cuda-device", -1], mvs)
+                return "GPU"
+            except StageFailed:
+                log = (d / "logs" / f"{key}.log").read_text("utf-8", errors="replace")
+                if "CUDA error" not in log:
+                    raise
+            with open(d / "logs" / f"{key}.log", "a", encoding="utf-8") as f:
+                f.write("\n===== GPU run failed with a CUDA error: re-running on CPU =====\n\n")
+            self._exec(pid, key, base + ["--cuda-device", -2], mvs)
+            return "GPU failed (CUDA error), ran on CPU"
 
-        self._timed(pid, "interface", lambda: omvs(
-            "interface", "InterfaceCOLMAP", "-i", dense, "-o", mvs / "scene.mvs",
-            "--image-folder", dense / "images"))
-        self._timed(pid, "densify", lambda: omvs(
-            "densify", "DensifyPointCloud", "-i", "scene.mvs", "-o", "scene_dense.mvs",
-            "--resolution-level", cfg["densify_resolution_level"],
-            "--max-resolution", cfg["densify_max_resolution"], "--cuda-device", -1))
-        need(mvs / "scene_dense.ply", "densify")
-        self._timed(pid, "mesh", lambda: omvs(
-            "mesh", "ReconstructMesh", "-i", "scene_dense.mvs", "-p", "scene_dense.ply",
-            "-o", "scene_mesh.ply"))
-        need(mvs / "scene_mesh.ply", "mesh")
-        self._timed(pid, "refine", lambda: omvs(
-            "refine", "RefineMesh", "-i", "scene_dense.mvs", "-m", "scene_mesh.ply",
-            "-o", "scene_refine.ply", "--resolution-level", cfg["refine_resolution_level"],
-            "--scales", cfg["refine_scales"]))
-        need(mvs / "scene_refine.ply", "refine")
-        self._timed(pid, "texture", lambda: omvs(
-            "texture", "TextureMesh", "-i", "scene_dense.mvs", "-m", "scene_refine.ply",
-            "-o", "scene_texture.obj", "--export-type", "obj",
-            "--resolution-level", cfg["texture_resolution_level"]))
-        need(mvs / "scene_texture.obj", "texture")
+        stages = [
+            ("interface", lambda: omvs(
+                "interface", "InterfaceCOLMAP", "-i", dense, "-o", mvs / "scene.mvs",
+                "--image-folder", dense / "images", gpu=False) and None, "scene.mvs"),
+            ("densify", lambda: omvs(
+                "densify", "DensifyPointCloud", "-i", "scene.mvs", "-o", "scene_dense.mvs",
+                "--resolution-level", cfg["densify_resolution_level"],
+                "--max-resolution", cfg["densify_max_resolution"]), "scene_dense.ply"),
+            ("mesh", lambda: omvs(
+                "mesh", "ReconstructMesh", "-i", "scene_dense.mvs", "-p", "scene_dense.ply",
+                "-o", "scene_mesh.ply"), "scene_mesh.ply"),
+            ("refine", lambda: omvs(
+                "refine", "RefineMesh", "-i", "scene_dense.mvs", "-m", "scene_mesh.ply",
+                "-o", "scene_refine.ply", "--resolution-level", cfg["refine_resolution_level"],
+                "--scales", cfg["refine_scales"], gpu=False), "scene_refine.ply"),
+            ("texture", lambda: omvs(
+                "texture", "TextureMesh", "-i", "scene_dense.mvs", "-m", "scene_refine.ply",
+                "-o", "scene_texture.obj", "--export-type", "obj",
+                "--resolution-level", cfg["texture_resolution_level"]), "scene_texture.obj"),
+        ]
+        for key, fn, output in stages:
+            if todo(key):
+                self._timed(pid, key, fn)
+            need(mvs / output, key)
 
         self._timed(pid, "export", lambda: self._export(pid, mvs, d))
 
@@ -370,7 +459,7 @@ class JobRunner:
         size = mesh.bounds[1] - mesh.bounds[0]
         result = {
             "faces": int(len(mesh.faces)), "vertices": int(len(mesh.vertices)),
-            "dense_points": int(n_dense), "registered_photos": getattr(self, "_registered", None),
+            "dense_points": int(n_dense), "registered_photos": projects.load(pid).get("registered_photos"),
             "bbox_size": [round(float(v), 4) for v in size],
             "units": "arbitrary (no scale reference yet)",
             "exports": sorted(f.name for f in exports.iterdir()),

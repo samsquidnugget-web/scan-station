@@ -52,8 +52,20 @@ async function refreshList() {
     : `<li class="muted">No scans yet.</li>`;
 }
 
+/** Steps a run can restart from: after the camera solve, up to the first unfinished step. */
+const RESUMABLE = ["undistort", "interface", "densify", "mesh", "refine", "texture", "export"];
+function resumable(stages: Stage[]): Stage[] {
+  const out: Stage[] = [];
+  for (const [i, s] of stages.entries()) {
+    const earlierOk = stages.slice(0, i).every((e) => e.status === "done" || e.status === "reused");
+    if (!earlierOk) break;
+    if (RESUMABLE.includes(s.key)) out.push(s);
+  }
+  return out.reverse(); // latest possible step first
+}
+
 function stageRow(s: Stage) {
-  const icon = { done: "✔", running: "⏳", failed: "✖", cancelled: "■", interrupted: "■", pending: "·" }[s.status] ?? "·";
+  const icon = { done: "✔", reused: "↺", running: "⏳", failed: "✖", cancelled: "■", interrupted: "■", pending: "·" }[s.status] ?? "·";
   return `<tr class="st-${esc(s.status)}"><td>${icon}</td><td>${esc(s.label)}</td>
     <td class="muted">${esc(s.detail ?? "")}</td><td class="num">${fmtTime(s.seconds)}</td>
     <td>${s.status !== "pending" ? `<button class="link" data-log="${esc(s.key)}">log</button>` : ""}</td></tr>`;
@@ -81,6 +93,11 @@ function render(p: Project) {
             <button id="run" ${running || !checked || status.busy ? "disabled" : ""}>Run reconstruction</button>
             ${running ? `<button id="cancel" class="danger">Cancel</button>` : ""}
           </div>
+          ${!running && job?.kind === "reconstruct" && resumable(job.stages).length ? `<div class="row">
+            <select id="resume-from">${resumable(job.stages).map((s) =>
+              `<option value="${esc(s.key)}">${esc(s.label)}</option>`).join("")}</select>
+            <button id="resume" ${status.busy ? "disabled" : ""}>Resume from this step</button>
+          </div>` : ""}
           ${job ? `<p class="job-${esc(job.status)}"><b>${esc(job.kind === "check" ? "Photo check" : "Reconstruction")}:
              ${esc(job.status)}</b> ${job.seconds ? `in ${fmtTime(job.seconds)}` : ""} ${job.error ? `<br>${esc(job.error)}` : ""}</p>
              <table class="stages">${job.stages.map(stageRow).join("")}</table>` : ""}
@@ -120,6 +137,13 @@ function render(p: Project) {
     try {
       await api(`/api/projects/${p.id}/run`, { method: "POST", body: JSON.stringify({
         preset: $<HTMLSelectElement>("#preset", d).value, exclude_flagged: $<HTMLInputElement>("#exclude", d).checked }) });
+      await load(p.id);
+    } catch (e) { alert((e as Error).message); }
+  });
+  $("#resume", d)?.addEventListener("click", async () => {
+    try {
+      await api(`/api/projects/${p.id}/run`, { method: "POST", body: JSON.stringify({
+        preset: $<HTMLSelectElement>("#preset", d).value, resume_from: $<HTMLSelectElement>("#resume-from", d).value }) });
       await load(p.id);
     } catch (e) { alert((e as Error).message); }
   });

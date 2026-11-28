@@ -87,7 +87,9 @@ def flag_set(photos: list[dict]) -> None:
     if not checked:
         return
     median_sharp = float(np.median([p["sharpness"] for p in checked]))
-    common = Counter((p["width"], p["height"], p["focal35"]) for p in checked).most_common(1)[0][0]
+    # Different photo sizes are fine (each size gets its own calibration);
+    # a different zoom (35 mm-equivalent focal length) is worth a warning.
+    common_zoom = Counter(p["focal35"] for p in checked).most_common(1)[0][0]
     for p in checked:
         flags = []
         if p["sharpness"] < BLUR_RATIO * median_sharp:
@@ -96,10 +98,6 @@ def flag_set(photos: list[dict]) -> None:
             flags.append("too dark")
         if p["mean"] > BRIGHT_MEAN or p["bright_frac"] > CLIP_BRIGHT_FRAC:
             flags.append("overexposed")
-        if (p["width"], p["height"], p["focal35"]) != common:
-            flags.append(f"different size/zoom ({p['width']}x{p['height']}, {p['focal35']} mm equiv.)")
+        if p["focal35"] != common_zoom:
+            flags.append(f"different zoom ({p['focal35']} mm equiv. vs {common_zoom} mm)")
         p["flags"] = flags
-
-
-def camera_groups(photos: list[dict]) -> int:
-    return len({(p["width"], p["height"], p["focal35"]) for p in photos})
