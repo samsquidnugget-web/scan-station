@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
+from . import notify
 from . import photos as photomod
 from . import projects
 from .config import COLMAP_EXE, openmvs
@@ -182,9 +183,37 @@ class JobRunner:
                     "stages": {s["key"]: s["seconds"] for s in j["stages"]},
                     "result": p.get("result") if status == "done" else None,
                 })
-        projects.update(pid, fin)
+        p = projects.update(pid, fin)
         self._proc = None
         self.current = None
+        self._notify(p, kind, status, error, total)
+
+    @staticmethod
+    def _notify(p: dict, kind: str, status: str, error: str | None, total: float) -> None:
+        """Windows notification when a scan finishes or fails (not when cancelled)."""
+        if not notify.enabled() or status not in ("done", "failed"):
+            return
+        if kind == "check" and status == "done":
+            return  # photo checks are quick; only a failure is worth a popup
+        mins = f"{total / 60:.0f} min" if total >= 90 else f"{total:.0f} s"
+        what = "Photo check" if kind == "check" else "Scan"
+        resumed = (p.get("job") or {}).get("options", {}).get("resume_from")
+        if resumed:
+            all_secs = sum(s.get("seconds") or 0 for s in p["job"]["stages"])
+            whole = f"{all_secs / 60:.0f} min" if all_secs >= 90 else f"{all_secs:.0f} s"
+            mins = f"{mins} (resumed; all steps {whole})"
+        if status == "done":
+            r = p.get("result") or {}
+            msg = (f"Finished in {mins}. {r.get('faces', 0):,} faces, "
+                   f"{r.get('registered_photos', '?')} photos placed. Click to view.")
+            title, sound = f"{what} finished: {p['name']}", "ok"
+        else:
+            title, sound = f"{what} failed: {p['name']}", "fail"
+            msg = f"After {mins}. {(error or '')[:180]}"
+        try:
+            notify.toast(title, msg, url=f"http://127.0.0.1:8000/#{p['id']}", kind=sound)
+        except Exception:  # noqa: BLE001 - a notification must never break a job
+            pass
 
     def _stage(self, pid, key, status, seconds=None, detail=None) -> None:
         def f(p):
@@ -413,7 +442,10 @@ class JobRunner:
             ("texture", lambda: omvs(
                 "texture", "TextureMesh", "-i", "scene_dense.mvs", "-m", "scene_refine.ply",
                 "-o", "scene_texture.obj", "--export-type", "obj",
-                "--resolution-level", cfg["texture_resolution_level"]), "scene_texture.obj"),
+                "--resolution-level", cfg["texture_resolution_level"],
+                # Seam levelling (on by default) blacked out ~17-24 % of the texture
+                # atlas on the radio scan, on GPU and CPU alike. Off until understood.
+                "--global-seam-leveling", 0, "--local-seam-leveling", 0), "scene_texture.obj"),
         ]
         for key, fn, output in stages:
             if todo(key):
@@ -445,10 +477,7 @@ class JobRunner:
         colored.export(exports / "scene_texture.ply")
 
         # Dense point cloud for the viewer's "points" mode (thinned if huge).
-        cloud = trimesh.load(mvs / "scene_dense.ply", process=False)
-        pts = np.asarray(cloud.vertices)
-        cols = getattr(cloud, "colors", None)
-        cols = np.asarray(cols) if cols is not None and len(cols) else None
+        pts, cols = read_point_ply(mvs / "scene_dense.ply")
         n_dense = len(pts)
         if n_dense > MAX_VIEWER_POINTS:
             idx = np.random.default_rng(0).choice(n_dense, MAX_VIEWER_POINTS, replace=False)
@@ -471,6 +500,68 @@ class JobRunner:
 def need(path: Path, stage: str) -> None:
     if not path.is_file() or path.stat().st_size == 0:
         raise StageFailed(f"Stage '{stage}' finished but {path.name} is missing. See logs/{stage}.log.")
+
+
+_PLY_TYPES = {"char": "i1", "int8": "i1", "uchar": "u1", "uint8": "u1", "short": "<i2",
+              "int16": "<i2", "ushort": "<u2", "uint16": "<u2", "int": "<i4", "int32": "<i4",
+              "uint": "<u4", "uint32": "<u4", "float": "<f4", "float32": "<f4",
+              "double": "<f8", "float64": "<f8"}
+
+
+def read_point_ply(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
+    """Read x/y/z (and red/green/blue if present) from a binary little-endian PLY.
+
+    OpenMVS's dense cloud stores a variable-length list per point (which photos
+    saw it), which trimesh can't read. This walks each point's record, using
+    numpy for the fixed-size parts.
+    """
+    data = path.read_bytes()
+    end = data.index(b"end_header") + len(b"end_header")
+    end += 2 if data[end:end + 2] == b"\r\n" else 1
+    header = data[:end].decode("ascii").splitlines()
+    if "format binary_little_endian 1.0" not in header:
+        raise StageFailed(f"{path.name}: only binary little-endian PLY is supported")
+    count, props, in_vertex = 0, [], False
+    for line in header:
+        parts = line.split()
+        if parts[:2] == ["element", "vertex"]:
+            count, in_vertex = int(parts[2]), True
+        elif parts and parts[0] == "element":
+            in_vertex = False
+        elif in_vertex and parts[:2] == ["property", "list"]:
+            props.append(("list", parts[4], np.dtype(_PLY_TYPES[parts[2]]), np.dtype(_PLY_TYPES[parts[3]])))
+        elif in_vertex and parts and parts[0] == "property":
+            props.append(("scalar", parts[2], np.dtype(_PLY_TYPES[parts[1]]), None))
+
+    # Fixed-size properties before the first list share one numpy record type.
+    fixed = []
+    for kind, name, dt, _ in props:
+        if kind == "list":
+            break
+        fixed.append((name, dt))
+    rec = np.dtype(fixed)
+    tail = props[len(fixed):]
+
+    if not tail:  # no lists: read the whole block at once
+        arr = np.frombuffer(data, dtype=rec, count=count, offset=end)
+    else:
+        if any(k == "scalar" for k, *_ in tail):
+            raise StageFailed(f"{path.name}: scalar after list property isn't supported")
+        arr = np.empty(count, dtype=rec)
+        raw = memoryview(data)
+        pos, size = end, rec.itemsize
+        lists = [(cdt.itemsize, cdt, idt.itemsize) for _, _, cdt, idt in tail]
+        for i in range(count):
+            arr[i] = np.frombuffer(raw[pos:pos + size], dtype=rec)[0]
+            pos += size
+            for csize, cdt, isize in lists:
+                n = int(np.frombuffer(raw[pos:pos + csize], dtype=cdt)[0])
+                pos += csize + n * isize
+    pts = np.stack([arr["x"], arr["y"], arr["z"]], axis=1).astype(np.float64)
+    names = rec.names
+    cols = (np.stack([arr["red"], arr["green"], arr["blue"]], axis=1).astype(np.uint8)
+            if {"red", "green", "blue"} <= set(names) else None)
+    return pts, cols
 
 
 def registered_images(model_dir: Path) -> int:

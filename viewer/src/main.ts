@@ -209,6 +209,10 @@ async function init() {
   const missing = Object.entries(status.tools).filter(([, ok]) => !ok).map(([t]) => t);
   $("#tools").textContent = missing.length ? `Missing tools: ${missing.join(", ")}` : "COLMAP + OpenMVS found";
   $("#tools").className = missing.length ? "error" : "muted";
+  $("#notify-test").addEventListener("click", async () => {
+    try { await api("/api/notify-test", { method: "POST" }); }
+    catch (e) { alert((e as Error).message); }
+  });
   const form = $<HTMLFormElement>("#new-form");
   (form.elements.namedItem("folder") as HTMLInputElement).value = status.default_folder;
   form.addEventListener("submit", async (ev) => {

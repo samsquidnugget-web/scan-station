@@ -96,6 +96,8 @@ export class ScanViewer {
 
   fit(): void {
     const target = this.meshes.length ? this.meshes : this.points ? [this.points] : [];
+    // Apply the latest rotation first, or the box is measured in the old pose.
+    this.root.updateMatrixWorld(true);
     const box = new THREE.Box3();
     for (const o of target) box.expandByObject(o);
     if (box.isEmpty()) return;

@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import projects
+from . import notify, projects
 from .config import COLMAP_EXE, SCANS_DIR, VIEWER_DIST, openmvs
 from .pipeline import PRESETS, RECON_STAGES, runner
 
@@ -80,6 +80,19 @@ def status():
             "scans_dir": str(SCANS_DIR),
             "presets": {k: v["label"] for k, v in PRESETS.items()},
             "default_folder": str(Path.home() / "Downloads")}
+
+
+@app.post("/api/notify-test")
+def notify_test():
+    """Show a sample notification, to check sound and Focus settings."""
+    if not notify.enabled():
+        raise HTTPException(400, "Notifications are turned off (SCANSTATION_NOTIFY=0).")
+    try:
+        notify.toast("Scan Station test", "If you can see and hear this, notifications work.",
+                     url="http://127.0.0.1:8000/", wait=True)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"Notification failed: {e}") from e
+    return {"shown": True}
 
 
 @app.get("/api/projects")
