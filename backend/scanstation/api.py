@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from . import notify, projects
 from .config import COLMAP_EXE, SCANS_DIR, VIEWER_DIST, openmvs
-from .pipeline import PRESETS, RECON_STAGES, runner
+from .pipeline import PRESETS, RECON_STAGES, disk_usage, runner
 
 def _mark_interrupted(p: dict) -> None:
     p["job"]["status"] = "interrupted"
@@ -133,6 +133,22 @@ def run(pid: str, req: RunRequest):
 def cancel(pid: str):
     _get(pid)
     return {"cancelled": runner.cancel(pid)}
+
+
+@app.get("/api/projects/{pid}/disk")
+def disk(pid: str):
+    _get(pid)
+    return disk_usage(pid)
+
+
+@app.post("/api/projects/{pid}/clean")
+def clean(pid: str):
+    _get(pid)
+    try:
+        info = runner.clean_intermediates(pid)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    return {**info, **disk_usage(pid)}
 
 
 @app.get("/api/projects/{pid}/log/{stage}", response_class=PlainTextResponse)

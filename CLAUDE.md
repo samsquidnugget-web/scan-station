@@ -256,7 +256,14 @@ Ran by hand on the radio (not part of the pipeline):
 4. Look for an OpenMVS Windows CUDA build that includes `sm_75`, or build
    OpenMVS from source (needs Visual Studio Build Tools, several GB: ask
    the owner first).
-5. Add a "clean intermediates" button (a scan uses about 9 GB).
+5. ~~Add a "clean intermediates" button~~ Done 29 Nov: **Disk space → Clean
+   intermediates** on each scan's page (`POST /api/projects/{id}/clean`).
+   Deletes `work/dense` and `work/mvs`; keeps photos, converted photos,
+   camera solve (`work/colmap`), models, exports, logs. Tested on a
+   hard-linked copy of the radio: freed 8.5 GB (9.3 → 0.76 GB), model still
+   showed and downloaded, resume limited to "undistort". Not yet tested: an
+   actual resume from "undistort" after cleaning. The radio itself has
+   **not** been cleaned (owner to decide).
 6. Try COLMAP's `global_mapper` to cut the 15-minute camera solve.
 7. Bracket (accuracy) needs a scale reference: ArUco scale bar or two-point
    scale in the viewer. Not built yet. Then the glossy or white item.

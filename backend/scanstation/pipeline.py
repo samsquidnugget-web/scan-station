@@ -110,6 +110,9 @@ class JobRunner:
             if not_done:
                 raise ValueError(f"Can't resume from {resume_from!r}: earlier stage(s) "
                                  f"{', '.join(not_done)} didn't finish.")
+            if p.get("cleaned") and resume_from != "undistort":
+                raise ValueError("This scan's working files were cleaned, so it can only resume "
+                                 "from 'undistort' (the camera solve is kept).")
             # The photo set is fixed by the camera solve, so keep that run's choice.
             exclude_flagged = job["options"].get("exclude_flagged", exclude_flagged)
             carry = {k: {**prev[k], "status": "reused"} for k in before}
@@ -318,7 +321,7 @@ class JobRunner:
             folder.mkdir(parents=True)
         for folder in (cdir, mvs):
             folder.mkdir(parents=True, exist_ok=True)
-        projects.update(pid, lambda p: p.update(result=None))
+        projects.update(pid, lambda p: p.update(result=None, cleaned=None))
 
         images = cdir / "images"
         db = cdir / "database.db"
@@ -495,6 +498,58 @@ class JobRunner:
         }
         projects.update(pid, lambda p: p.update(result=result))
         return f"{result['faces']:,} faces, {n_dense:,} dense points"
+
+
+    # ---------- cleaning ----------
+    def clean_intermediates(self, pid: str) -> dict:
+        """Delete the big working folders, keeping what's needed to view, download and re-run.
+
+        Kept: photos/, converted photos and thumbnails (work/images, work/thumbs),
+        the camera solve (work/colmap), models/, exports/, logs/. Removed:
+        work/dense (undistorted photos, depth maps) and work/mvs (OpenMVS scene,
+        depth maps, dense cloud, meshes). Afterwards a run can resume from
+        "undistort" (the camera solve is reused), but not from later steps.
+        """
+        with self._lock:
+            if self.busy() and self.current == pid:
+                raise RuntimeError("This scan is running; wait for it to finish or cancel it first.")
+            d = projects.project_dir(pid)
+            before = folder_bytes(d)
+            removed = []
+            for name in CLEANABLE:
+                folder = d / "work" / name
+                if folder.exists():
+                    shutil.rmtree(folder)
+                    removed.append(f"work/{name}")
+            freed = before - folder_bytes(d)
+            info = {"at": projects.now(), "freed_bytes": freed, "removed": removed}
+            projects.update(pid, lambda p: p.update(cleaned=info))
+            return info
+
+
+CLEANABLE = ("dense", "mvs")
+
+
+def folder_bytes(folder: Path) -> int:
+    """Disk used by a folder. Hard-linked files are counted once."""
+    seen, total = set(), 0
+    for root, _dirs, files in os.walk(folder):
+        for f in files:
+            try:
+                st = os.stat(os.path.join(root, f))
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            total += st.st_size
+    return total
+
+
+def disk_usage(pid: str) -> dict:
+    d = projects.project_dir(pid)
+    return {"total_bytes": folder_bytes(d),
+            "cleanable_bytes": sum(folder_bytes(d / "work" / n) for n in CLEANABLE)}
 
 
 def need(path: Path, stage: str) -> None:
